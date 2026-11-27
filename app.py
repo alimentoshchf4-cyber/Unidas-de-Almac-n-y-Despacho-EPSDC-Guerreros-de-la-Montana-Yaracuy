@@ -4,29 +4,31 @@ import json
 from pathlib import Path
 import sqlite3
 import uuid
+from fpdf import FPDF
 import pandas as pd
 import streamlit as st
 
 # ==============================================================================
-# 1. IDENTIDAD INSTITUCIONAL, LOGOS DEL REPOSITORIO Y ARQUITECTURA (EPSDC)
+# 1. IDENTIDAD INSTITUCIONAL, LOGOS Y GOBERNANZA EPSDC
 # ==============================================================================
 st.set_page_config(
-    page_title="EPSDC Guerreros de la Montaña de Yaracuy | Sistema Integral",
+    page_title="EPSDC Guerreros de la Montaña de Yaracuy | Almacén, Recepción y Despacho",
     page_icon="🏔️",
     layout="wide",
 )
 
 BASE_DIR = Path(__file__).resolve().parent
 ENTIDAD_NOMBRE = "EPSDC Guerreros de la Montaña de Yaracuy"
+ENTIDAD_RIF = "RIF: 507789474"
 ENTIDAD_SUBTITULO = (
-    "Empresa de Propiedad Social Directa Comunal · Yaracuy, Venezuela · "
-    "Arquitectura Implementada: Almacén, Recepción, Despacho, Ventas y Finanzas"
+    f"Empresa de Propiedad Social Directa Comunal · {ENTIDAD_RIF} · Yaracuy, Venezuela · "
+    "Alianza: Torrefactora El Cafetal & Por Tu Café"
 )
 DB_PATH = str(BASE_DIR / "guerreros_montana_epsdc.db")
 
 LOGOS_CONFIG = [
-    {"archivo": "logo_elcafetal.jpg", "titulo": "El Cafetal"},
-    {"archivo": "logo_portucafe.jpg", "titulo": "Portucafé"},
+    {"archivo": "logo_elcafetal.jpg", "titulo": "Torrefactora El Cafetal"},
+    {"archivo": "logo_portucafe.jpg", "titulo": "Por Tu Café"},
 ]
 
 
@@ -47,7 +49,7 @@ def resolver_ruta_logo(nombre_archivo: str) -> Path | None:
 
 
 def renderizar_logos_aliados(ancho: int = 115, en_barra_lateral: bool = False) -> None:
-    """Renderiza logo_elcafetal.jpg y logo_portucafe.jpg si están presentes."""
+    """Renderiza logo_elcafetal.jpg y logo_portucafe.jpg si existen en el repositorio."""
     contenedor = st.sidebar if en_barra_lateral else st
     cols = contenedor.columns(len(LOGOS_CONFIG))
     for col, logo in zip(cols, LOGOS_CONFIG):
@@ -69,9 +71,9 @@ TIPOS_ITEM = [
 
 ESTADOS_CALIDAD = ["Aprobado", "Cuarentena / Observado", "Rechazado"]
 TIPOS_INGRESO = [
-    "Compra (Orden de Compra)",
-    "Producción / Traslado Comunal",
-    "Devolución / Reingreso",
+    "Compra / Acopio Agrícola (OC)",
+    "Producción / Maquila El Cafetal",
+    "Devolución / Reingreso de Ruta",
     "Suministro / Consumo Interno",
 ]
 REGLAS_SALIDA = ["FEFO", "FIFO", "LIFO", "Directo / Sin Rotación"]
@@ -79,7 +81,297 @@ ESTADOS_DESPACHO = ["Preparado / Picking", "Cargado en Unidad", "Despachado"]
 
 
 # ==============================================================================
-# 2. CAPA DE PERSISTENCIA Y ARQUITECTURA DE DATOS (SQLITE)
+# 2. GENERACIÓN DE DOCUMENTOS PDF OFICIALES (ACTAS Y GUÍAS DE DESPACHO)
+# ==============================================================================
+def _txt_pdf(valor: object) -> str:
+    """Normaliza texto a Latin-1 seguro para FPDF estándar."""
+    return str(valor or "").encode("latin-1", "replace").decode("latin-1")
+
+
+class DocumentoEPSDCPDF(FPDF):
+    def __init__(self, titulo_doc: str, codigo_doc: str):
+        super().__init__(orientation="P", unit="mm", format="Letter")
+        self.titulo_doc = titulo_doc
+        self.codigo_doc = codigo_doc
+        self.set_auto_page_break(auto=True, margin=18)
+
+    def header(self):
+        logo_izq = resolver_ruta_logo("logo_elcafetal.jpg")
+        logo_der = resolver_ruta_logo("logo_portucafe.jpg")
+
+        if logo_izq is not None:
+            try:
+                self.image(str(logo_izq), x=12, y=10, w=22)
+            except Exception:
+                pass
+        if logo_der is not None:
+            try:
+                self.image(str(logo_der), x=182, y=10, w=22)
+            except Exception:
+                pass
+
+        self.set_xy(36, 11)
+        self.set_font("Helvetica", "B", 11)
+        self.cell(142, 5, _txt_pdf(ENTIDAD_NOMBRE.upper()), align="C", new_x="LMARGIN", new_y="NEXT")
+        self.set_x(36)
+        self.set_font("Helvetica", "", 8.5)
+        self.cell(
+            142,
+            4.5,
+            _txt_pdf(f"{ENTIDAD_RIF} · Unidad de Almacén, Recepción y Despacho · Yaracuy, Venezuela"),
+            align="C",
+            new_x="LMARGIN",
+            new_y="NEXT",
+        )
+        self.set_x(36)
+        self.set_font("Helvetica", "B", 10)
+        self.cell(
+            142,
+            6,
+            _txt_pdf(f"{self.titulo_doc} — Nro. {self.codigo_doc}"),
+            align="C",
+            new_x="LMARGIN",
+            new_y="NEXT",
+        )
+        self.ln(4)
+        self.set_draw_color(60, 60, 60)
+        self.line(12, self.get_y(), 204, self.get_y())
+        self.ln(4)
+
+    def footer(self):
+        self.set_y(-14)
+        self.set_font("Helvetica", "I", 7.5)
+        self.set_text_color(90, 90, 90)
+        self.cell(
+            0,
+            5,
+            _txt_pdf(
+                f"Documento emitido por Sistema Operativo {ENTIDAD_NOMBRE} ({ENTIDAD_RIF}) · "
+                f"Impreso: {datetime.now().strftime('%Y-%m-%d %H:%M')} · Página {self.page_no()}"
+            ),
+            align="C",
+        )
+
+
+def generar_pdf_acta_recepcion(acta: dict) -> bytes:
+    """Genera un Acta de Recepción y Pesaje oficial en formato PDF descargable."""
+    pdf = DocumentoEPSDCPDF("ACTA DE RECEPCIÓN Y CERTIFICACIÓN DE CALIDAD", acta["acta_id"])
+    pdf.add_page()
+
+    # Bloque 1: Datos de Identificación y Pre-Arribo
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_fill_color(235, 240, 235)
+    pdf.cell(192, 6.5, _txt_pdf("1. IDENTIFICACIÓN DEL INGRESO Y PRE-ARRIBO"), border=1, fill=True, new_x="LMARGIN", new_y="NEXT")
+
+    pdf.set_font("Helvetica", "", 9)
+    filas_id = [
+        ("Código de Acta:", acta["acta_id"], "Fecha / Hora Registro:", acta["fecha_registro"]),
+        ("Tipo de Ingreso:", acta["tipo_ingreso"], "Doc. Pre-Arribo Ref.:", acta["doc_referencia"]),
+        ("Línea de Negocio:", acta["linea_negocio"], "Centro de Costo:", acta["centro_costo"]),
+    ]
+    for k1, v1, k2, v2 in filas_id:
+        pdf.set_font("Helvetica", "B", 8.5)
+        pdf.cell(38, 6, _txt_pdf(k1), border=1)
+        pdf.set_font("Helvetica", "", 8.5)
+        pdf.cell(58, 6, _txt_pdf(v1), border=1)
+        pdf.set_font("Helvetica", "B", 8.5)
+        pdf.cell(38, 6, _txt_pdf(k2), border=1)
+        pdf.set_font("Helvetica", "", 8.5)
+        pdf.cell(58, 6, _txt_pdf(v2), border=1, new_x="LMARGIN", new_y="NEXT")
+
+    pdf.ln(3)
+
+    # Bloque 2: Detalle Técnico del Ítem y Pesaje
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.cell(192, 6.5, _txt_pdf("2. VERIFICACIÓN FÍSICA, PESAJE Y CONTROL DE CALIDAD"), border=1, fill=True, new_x="LMARGIN", new_y="NEXT")
+
+    filas_item = [
+        ("SKU / Código:", acta["sku"], "Clasificación:", acta["tipo_item"]),
+        ("Descripción:", acta["nombre"], "Lote / Serie:", acta["lote"]),
+        (
+            "Cantidad Recibida:",
+            f"{acta['cantidad_base']:g} {acta['unidad_base']}",
+            "Cantidad Esperada:",
+            f"{acta['esperado_base']:g} {acta['unidad_base']}" if acta["esperado_base"] > 0 else "Ingreso Directo",
+        ),
+        (
+            "Diferencia:",
+            f"{acta['diferencia']:+g} {acta['unidad_base']}",
+            "Saldo Disponible:",
+            f"{acta['saldo_disponible']:g} {acta['unidad_base']}",
+        ),
+        ("Peso Bruto (kg):", f"{acta['peso_bruto']:g} kg", "Peso Neto (kg):", f"{acta['peso_neto']:g} kg"),
+        ("Estado Empaque:", acta["estado_empaque"], "Conservación / Hum.:", acta["condicion_conservacion"]),
+        ("Fecha Vencimiento:", acta["fecha_vencimiento"] or "No Aplica", "Regla Rotación:", acta["regla_salida"]),
+        ("Estatus Calidad:", acta["estado_calidad"].upper(), "Ubicación Asignada:", acta["ubicacion"]),
+    ]
+    for k1, v1, k2, v2 in filas_item:
+        pdf.set_font("Helvetica", "B", 8.5)
+        pdf.cell(38, 6, _txt_pdf(k1), border=1)
+        pdf.set_font("Helvetica", "", 8.5)
+        pdf.cell(58, 6, _txt_pdf(v1), border=1)
+        pdf.set_font("Helvetica", "B", 8.5)
+        pdf.cell(38, 6, _txt_pdf(k2), border=1)
+        pdf.set_font("Helvetica", "", 8.5)
+        pdf.cell(58, 6, _txt_pdf(v2), border=1, new_x="LMARGIN", new_y="NEXT")
+
+    pdf.ln(3)
+
+    # Bloque 3: Valoración Contable (Candado Finanzas)
+    costo_total = round(float(acta["cantidad_base"]) * float(acta["costo_unitario"]), 2)
+    total_con_flete = round(costo_total + float(acta["gasto_adicional"]), 2)
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.cell(192, 6.5, _txt_pdf("3. VALORACIÓN DE ENTRADA (SOPORTE CONTABLE FINANZAS)"), border=1, fill=True, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 8.5)
+    pdf.cell(
+        192,
+        6.5,
+        _txt_pdf(
+            f"Costo Unitario: ${acta['costo_unitario']:,.2f} / {acta['unidad_base']}   |   "
+            f"Subtotal Mercancía: ${costo_total:,.2f}   |   "
+            f"Flete / Gasto Adic.: ${acta['gasto_adicional']:,.2f}   |   "
+            f"Total Causado: ${total_con_flete:,.2f}"
+        ),
+        border=1,
+        new_x="LMARGIN",
+        new_y="NEXT",
+    )
+
+    pdf.ln(3)
+    pdf.set_font("Helvetica", "B", 8.5)
+    pdf.cell(192, 6, _txt_pdf("Observaciones / Novedades de Recepción y Calidad:"), border="LTR", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 8.5)
+    obs_txt = acta["motivo_novedad"] or "Sin novedades reportadas durante descarga y verificación física."
+    if acta.get("tiene_evidencia"):
+        obs_txt += " [Evidencia fotográfica adjunta en sistema]."
+    pdf.multi_cell(192, 5.5, _txt_pdf(obs_txt), border="LBR")
+
+    # Bloque 4: Firmas y Candados de Control
+    pdf.ln(14)
+    pdf.set_font("Helvetica", "", 8)
+    anchos_firma = [64, 64, 64]
+    etiquetas = [
+        "Entregado por (Proveedor / Productor)",
+        "Recibido y Pesado (Coord. Almacén)",
+        "Certificación Calidad / Contraloría",
+    ]
+    for w in anchos_firma:
+        pdf.cell(w - 4, 5, "_______________________________", align="C")
+        pdf.cell(4, 5, "")
+    pdf.ln(4.5)
+    for w, et in zip(anchos_firma, etiquetas):
+        pdf.cell(w - 4, 4.5, _txt_pdf(et), align="C")
+        pdf.cell(4, 4.5, "")
+    pdf.ln(4)
+    for w in anchos_firma:
+        pdf.cell(w - 4, 4, _txt_pdf("Nombre, C.I., Firma y Sello"), align="C")
+        pdf.cell(4, 4, "")
+
+    return bytes(pdf.output())
+
+
+def generar_pdf_guia_despacho(guia: dict) -> bytes:
+    """Genera una Guía de Despacho / Nota de Entrega oficial en PDF descargable."""
+    pdf = DocumentoEPSDCPDF("GUÍA DE DESPACHO Y MOVILIZACIÓN DE MERCANCÍA", guia["guia_id"])
+    pdf.add_page()
+
+    # Bloque 1: Datos de Salida y Destino
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_fill_color(235, 240, 235)
+    pdf.cell(192, 6.5, _txt_pdf("1. DATOS DE ORDEN DE SALIDA, DESTINO Y TRANSPORTE"), border=1, fill=True, new_x="LMARGIN", new_y="NEXT")
+
+    filas_guia = [
+        ("Nro. Guía:", guia["guia_id"], "Fecha / Hora Emisión:", guia["fecha_hora"]),
+        ("Tipo de Salida:", guia["tipo_salida"], "Estatus Despacho:", guia["estado_despacho"]),
+        ("Destino / Cliente:", guia["destino_comunal_cliente"], "Transporte / Unidad:", guia["transporte"] or "Por asignar"),
+        ("SKU / Ítem:", f"{guia['sku']} - {guia['nombre']}", "Regla Rotación:", guia["regla_salida"]),
+        (
+            "Cantidad Total:",
+            f"{guia['cantidad_solicitada']:g} {guia['unidad_base']}",
+            "Doble Conteo Físico:",
+            "VALIDADO OK" if guia.get("doble_conteo_validado") else "Pendiente",
+        ),
+        (
+            "Costo Lote Salida:",
+            f"${guia['costo_total_salida']:,.2f}",
+            "Valor Ref. Colocación:",
+            f"${guia['ingreso_estimado_venta']:,.2f}",
+        ),
+    ]
+    for k1, v1, k2, v2 in filas_guia:
+        pdf.set_font("Helvetica", "B", 8.5)
+        pdf.cell(36, 6, _txt_pdf(k1), border=1)
+        pdf.set_font("Helvetica", "", 8.5)
+        pdf.cell(60, 6, _txt_pdf(v1), border=1)
+        pdf.set_font("Helvetica", "B", 8.5)
+        pdf.cell(38, 6, _txt_pdf(k2), border=1)
+        pdf.set_font("Helvetica", "", 8.5)
+        pdf.cell(58, 6, _txt_pdf(v2), border=1, new_x="LMARGIN", new_y="NEXT")
+
+    pdf.ln(4)
+
+    # Bloque 2: Desglose de Lotes Asignados por Picking
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.cell(192, 6.5, _txt_pdf(f"2. TRAZABILIDAD DE LOTES DESPACHADOS (PICKING {guia['regla_salida']})"), border=1, fill=True, new_x="LMARGIN", new_y="NEXT")
+
+    headers = ["Acta Origen", "Lote", "Ubicación", "Vencimiento", "Cant. Despachada", "Costo Unit. ($)"]
+    widths = [34, 38, 32, 28, 32, 28]
+    pdf.set_font("Helvetica", "B", 8)
+    for h, w in zip(headers, widths):
+        pdf.cell(w, 6, _txt_pdf(h), border=1, align="C")
+    pdf.ln()
+
+    pdf.set_font("Helvetica", "", 8)
+    for c in guia.get("lotes_consumidos", []):
+        vals = [
+            c.get("acta_origen", ""),
+            c.get("lote", ""),
+            c.get("ubicacion", ""),
+            c.get("fecha_vencimiento", "N/A"),
+            f"{c.get('cantidad_despachada', 0):g} {guia['unidad_base']}",
+            f"${float(c.get('costo_unitario', 0)):,.2f}",
+        ]
+        for v, w in zip(vals, widths):
+            pdf.cell(w, 6, _txt_pdf(v), border=1, align="C")
+        pdf.ln()
+
+    pdf.ln(3)
+    pdf.set_font("Helvetica", "B", 8.5)
+    pdf.cell(192, 6, _txt_pdf("Observaciones / Factura / Referencia de Entrega:"), border="LTR", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 8.5)
+    pdf.multi_cell(
+        192,
+        5.5,
+        _txt_pdf(guia["observacion"] or "Mercancía verificada y embalada conforme para su entrega certificada."),
+        border="LBR",
+    )
+
+    # Bloque 3: Firmas de Doble Conteo y Recepción Conforme
+    pdf.ln(14)
+    pdf.set_font("Helvetica", "", 8)
+    anchos_firma = [64, 64, 64]
+    etiquetas = [
+        "Despachado por (Almacén EPSDC)",
+        "Transportista / Conductor (Doble Conteo)",
+        "Recibido Conforme (Cliente / Comuna)",
+    ]
+    for w in anchos_firma:
+        pdf.cell(w - 4, 5, "_______________________________", align="C")
+        pdf.cell(4, 5, "")
+    pdf.ln(4.5)
+    for w, et in zip(anchos_firma, etiquetas):
+        pdf.cell(w - 4, 4.5, _txt_pdf(et), align="C")
+        pdf.cell(4, 4.5, "")
+    pdf.ln(4)
+    for w in anchos_firma:
+        pdf.cell(w - 4, 4, _txt_pdf("Nombre, C.I., Firma y Sello"), align="C")
+        pdf.cell(4, 4, "")
+
+    return bytes(pdf.output())
+
+
+# ==============================================================================
+# 3. CAPA DE PERSISTENCIA Y ARQUITECTURA DE DATOS (SQLITE)
 # ==============================================================================
 def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -88,7 +380,7 @@ def get_conn() -> sqlite3.Connection:
 
 
 def init_db() -> None:
-    """Inicializa el esquema relacional de la EPSDC y datos base si está vacío."""
+    """Inicializa el esquema relacional de la EPSDC y datos maestros si está vacío."""
     with get_conn() as conn:
         conn.executescript(
             """
@@ -96,6 +388,7 @@ def init_db() -> None:
                 sku TEXT PRIMARY KEY,
                 nombre TEXT NOT NULL,
                 tipo TEXT NOT NULL,
+                linea_negocio TEXT NOT NULL,
                 unidad_base TEXT NOT NULL,
                 factor_conversion REAL NOT NULL,
                 unidad_empaque TEXT NOT NULL,
@@ -108,6 +401,7 @@ def init_db() -> None:
 
             CREATE TABLE IF NOT EXISTS documentos_prearribo (
                 doc_id TEXT PRIMARY KEY,
+                tipo_doc TEXT NOT NULL,
                 sku TEXT NOT NULL,
                 esperado_base REAL NOT NULL,
                 origen_proveedor TEXT NOT NULL
@@ -121,6 +415,7 @@ def init_db() -> None:
                 sku TEXT NOT NULL,
                 nombre TEXT NOT NULL,
                 tipo_item TEXT NOT NULL,
+                linea_negocio TEXT NOT NULL,
                 unidad_base TEXT NOT NULL,
                 cantidad_base REAL NOT NULL,
                 saldo_disponible REAL NOT NULL,
@@ -128,7 +423,7 @@ def init_db() -> None:
                 diferencia REAL NOT NULL,
                 lote TEXT NOT NULL,
                 estado_empaque TEXT NOT NULL,
-                condicion_termica TEXT NOT NULL,
+                condicion_conservacion TEXT NOT NULL,
                 fecha_vencimiento TEXT,
                 peso_bruto REAL NOT NULL,
                 peso_neto REAL NOT NULL,
@@ -154,6 +449,7 @@ def init_db() -> None:
                 regla_salida TEXT NOT NULL,
                 destino_comunal_cliente TEXT NOT NULL,
                 transporte TEXT NOT NULL,
+                doble_conteo_validado INTEGER NOT NULL,
                 estado_despacho TEXT NOT NULL,
                 costo_total_salida REAL NOT NULL,
                 ingreso_estimado_venta REAL NOT NULL,
@@ -186,32 +482,35 @@ def init_db() -> None:
 
         if conn.execute("SELECT COUNT(*) FROM catalogo").fetchone()[0] == 0:
             items_iniciales = [
-                ("MP-001", "Maíz / Grano de Producción Local", "Materia Prima", "kg", 25.0, "Saco", 500.0, "FEFO", "ZONA-MP-A1", 0.70, 0.0),
-                ("PT-101", "Harina / Snack Nutricional Comunal", "Producto Terminado", "und", 24.0, "Caja", 300.0, "FEFO", "ZONA-PT-B2", 1.10, 1.65),
-                ("INS-201", "Empaque / Etiqueta de Identificación", "Insumos", "rollo", 1.0, "Rollo", 40.0, "FIFO", "ZONA-INS-C1", 15.00, 0.0),
-                ("MAT-301", "Herramienta / Repuesto de Planta", "Materiales", "und", 1.0, "Unidad", 10.0, "FIFO", "ZONA-MAT-D1", 20.00, 0.0),
-                ("SUM-401", "Insumo de Limpieza / EPP Operativo", "Suministros", "und", 12.0, "Bulto", 20.0, "FIFO", "ZONA-SUM-E1", 5.50, 0.0),
+                ("MP-CAFE-01", "Café Verde de Acopio Agrícola", "Materia Prima", "Agroalimentaria", "kg", 46.0, "Quintal", 500.0, "FIFO", "ZONA-MP-A1", 2.80, 0.0),
+                ("MP-ARROZ-01", "Arroz Paddy de Producción Regional", "Materia Prima", "Agroalimentaria", "kg", 50.0, "Saco", 1000.0, "FEFO", "ZONA-MP-A2", 0.65, 0.0),
+                ("PT-PTC-50", "Por Tu Café Molido Empaque 50g", "Producto Terminado", "Agroalimentaria", "und", 40.0, "Bulto", 400.0, "FEFO", "ZONA-PT-B1", 0.55, 0.85),
+                ("PT-PTC-100", "Por Tu Café Molido Empaque 100g", "Producto Terminado", "Agroalimentaria", "und", 24.0, "Caja", 300.0, "FEFO", "ZONA-PT-B1", 1.00, 1.50),
+                ("PT-PTC-200", "Por Tu Café Molido Empaque 200g", "Producto Terminado", "Agroalimentaria", "und", 12.0, "Caja", 240.0, "FEFO", "ZONA-PT-B2", 1.90, 2.85),
+                ("INS-EMP-01", "Empaque Laminado / Etiqueta Por Tu Café", "Insumos", "Agroalimentaria", "rollo", 1.0, "Rollo", 30.0, "FIFO", "ZONA-INS-C1", 22.00, 0.0),
+                ("MAT-FERR-01", "Herramienta Menor / Repuesto Agrícola", "Materiales", "Agrotécnica y Ferretera", "und", 1.0, "Unidad", 15.0, "FIFO", "ZONA-MAT-D1", 18.00, 0.0),
+                ("SUM-BIO-01", "Bioinsumo / Limpieza y EPP Operativo", "Suministros", "Agrotécnica y Ferretera", "und", 12.0, "Bulto", 25.0, "FEFO", "ZONA-SUM-E1", 7.50, 0.0),
             ]
             conn.executemany(
                 """
                 INSERT INTO catalogo (
-                    sku, nombre, tipo, unidad_base, factor_conversion,
+                    sku, nombre, tipo, linea_negocio, unidad_base, factor_conversion,
                     unidad_empaque, stock_minimo, regla_salida, zona_sugerida,
                     costo_referencia, precio_venta_ref
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 items_iniciales,
             )
 
         if conn.execute("SELECT COUNT(*) FROM documentos_prearribo").fetchone()[0] == 0:
             docs_iniciales = [
-                ("OC-GMY-001", "MP-001", 1000.0, "Productores Agrícolas de Yaracuy"),
-                ("OP-GMY-010", "PT-101", 720.0, "Planta de Procesamiento Comunal"),
-                ("OC-GMY-015", "INS-201", 50.0, "Proveedor de Empaques Regional"),
-                ("DEV-GMY-002", "PT-101", 48.0, "Distribución Comunal San Felipe"),
+                ("OC-GMY-001", "Orden de Compra (OC)", "MP-CAFE-01", 920.0, "Pequeños Agricultores - Yaracuy / Lara"),
+                ("OP-MAQ-004", "Orden de Maquila / Traslado", "PT-PTC-100", 720.0, "Torrefactora El Cafetal"),
+                ("OC-GMY-009", "Orden de Compra (OC)", "INS-EMP-01", 40.0, "Proveedor de Empaques Nacional"),
+                ("DEV-RUTA-02", "Nota de Devolución / Reingreso", "PT-PTC-100", 24.0, "Ruta Comercial San Felipe"),
             ]
             conn.executemany(
-                "INSERT INTO documentos_prearribo (doc_id, sku, esperado_base, origen_proveedor) VALUES (?, ?, ?, ?)",
+                "INSERT INTO documentos_prearribo (doc_id, tipo_doc, sku, esperado_base, origen_proveedor) VALUES (?, ?, ?, ?, ?)",
                 docs_iniciales,
             )
 
@@ -266,7 +565,7 @@ def get_item(sku: str, catalogo: list[dict]) -> dict:
 
 
 # ==============================================================================
-# 3. MOTOR DE EVENTOS TRANSVERSALES Y PICKING (ALMACÉN, VENTAS, DESPACHO, FINANZAS)
+# 4. MOTOR DE EVENTOS TRANSVERSALES Y PICKING (ALMACÉN, VENTAS, DESPACHO, FINANZAS)
 # ==============================================================================
 def registrar_evento(conn: sqlite3.Connection, area: str, referencia: str, mensaje: str, prioridad: str) -> None:
     conn.execute(
@@ -279,7 +578,7 @@ def registrar_evento(conn: sqlite3.Connection, area: str, referencia: str, mensa
 
 
 def propagar_eventos_recepcion(conn: sqlite3.Connection, acta: dict) -> None:
-    """Etapa 5 de Recepción: actualiza y notifica en tiempo real a Ventas, Despacho y Finanzas."""
+    """Etapa 5 de Recepción: dispara eventos automáticos a Ventas, Despacho y Finanzas."""
     tipo = acta["tipo_item"]
     estado = acta["estado_calidad"]
     cant_base = acta["cantidad_base"]
@@ -290,8 +589,8 @@ def propagar_eventos_recepcion(conn: sqlite3.Connection, acta: dict) -> None:
             conn,
             "Ventas",
             acta["acta_id"],
-            f"STOCK VENDIBLE DISPONIBLE: +{cant_base:g} {acta['unidad_base']} de {acta['nombre']} "
-            f"(Lote: {acta['lote']}) listos para colocación y distribución.",
+            f"STOCK VENDIBLE LIBERADO: +{cant_base:g} {acta['unidad_base']} de {acta['nombre']} "
+            f"(Lote: {acta['lote']}) disponibles para comercialización y preventa.",
             "Alta",
         )
     elif estado != "Aprobado" and tipo == "Producto Terminado":
@@ -299,8 +598,8 @@ def propagar_eventos_recepcion(conn: sqlite3.Connection, acta: dict) -> None:
             conn,
             "Ventas",
             acta["acta_id"],
-            f"STOCK NO VENDIBLE ({estado.upper()}): {cant_base:g} {acta['unidad_base']} de "
-            f"{acta['nombre']} (Lote: {acta['lote']}) excluidos de oferta comercial.",
+            f"STOCK BLOQUEADO ({estado.upper()}): {cant_base:g} {acta['unidad_base']} de "
+            f"{acta['nombre']} (Lote: {acta['lote']}) excluidos de stock vendible.",
             "Preventiva",
         )
     else:
@@ -308,17 +607,17 @@ def propagar_eventos_recepcion(conn: sqlite3.Connection, acta: dict) -> None:
             conn,
             "Ventas",
             acta["acta_id"],
-            f"ABASTECIMIENTO DE PLANTA: Ingreso de {tipo} ({acta['nombre']}) en estatus {estado}.",
+            f"ABASTECIMIENTO ({acta['linea_negocio']}): Ingreso de {tipo} ({acta['nombre']}) en estatus {estado}.",
             "Informativa",
         )
 
-    if acta["tipo_ingreso"] == "Devolución / Reingreso":
+    if acta["tipo_ingreso"] == "Devolución / Reingreso de Ruta":
         registrar_evento(
             conn,
             "Despacho",
             acta["acta_id"],
-            f"RETORNO PROCESADO ({estado}): {acta['doc_referencia']} | Lote {acta['lote']} -> "
-            f"{'Apto para nueva salida' if estado == 'Aprobado' else 'Retenido / No apto para despacho'}.",
+            f"RETORNO DE RUTA ({estado}): {acta['doc_referencia']} | Lote {acta['lote']} -> "
+            f"{'Apto para reventa/salida' if estado == 'Aprobado' else 'Retenido / No apto para reventa'}.",
             "Operativa",
         )
     else:
@@ -332,14 +631,14 @@ def propagar_eventos_recepcion(conn: sqlite3.Connection, acta: dict) -> None:
         )
 
     if tipo == "Suministros":
-        imputacion = f"GASTO OPERATIVO (Centro de Costo: {acta['centro_costo'] or 'General'})"
+        imputacion = f"GASTO OPERATIVO / SUMINISTRO (Centro de Costo: {acta['centro_costo'] or 'Operaciones'})"
     elif tipo == "Materiales":
-        imputacion = f"ACTIVO / MANTENIMIENTO ({acta['centro_costo'] or 'Planta'})"
+        imputacion = f"ACTIVO / HERRAMIENTA-MANTENIMIENTO (Centro de Costo: {acta['centro_costo'] or 'Planta'})"
     else:
-        imputacion = f"INVENTARIO / FONDO SOCIAL ({tipo})"
+        imputacion = f"INVENTARIO / ACOPIO-MAQUILA ({tipo} · {acta['linea_negocio']})"
 
     novedad_fin = (
-        f" | Conciliar diferencia ({acta['diferencia']:+g} {acta['unidad_base']}) o ajuste de proveedor."
+        f" | Conciliar diferencia ({acta['diferencia']:+g} {acta['unidad_base']}) o liquidación/nota de crédito."
         if acta["diferencia"] != 0 or estado != "Aprobado"
         else ""
     )
@@ -354,7 +653,7 @@ def propagar_eventos_recepcion(conn: sqlite3.Connection, acta: dict) -> None:
 
 
 def obtener_lotes_disponibles(sku: str, regla: str) -> list[dict]:
-    """Devuelve lotes aprobados con saldo > 0 ordenados según FEFO/FIFO/LIFO."""
+    """Devuelve lotes aprobados con saldo > 0 ordenados según regla FEFO/FIFO/LIFO."""
     with get_conn() as conn:
         rows = conn.execute(
             """
@@ -387,15 +686,18 @@ def ejecutar_picking_y_despacho(
     tipo_salida: str,
     destino_comunal_cliente: str,
     transporte: str,
+    doble_conteo_validado: bool,
     estado_despacho: str,
     observacion: str,
 ) -> tuple[bool, str]:
-    """Descuenta saldo aprobado según regla FEFO/FIFO/LIFO y propaga a Ventas y Finanzas."""
+    """Descuenta saldo aprobado según regla FEFO/FIFO/LIFO en SQLite y propaga eventos."""
     item = get_item(sku, catalogo)
     regla = item["regla_salida"]
     lotes = obtener_lotes_disponibles(sku, regla)
     stock_total_aprobado = sum(l["saldo_disponible"] for l in lotes)
 
+    if not doble_conteo_validado:
+        return False, "Candado de control: confirme el doble conteo entre almacenista y conductor/receptor."
     if cantidad_requerida <= 0:
         return False, "La cantidad a despachar debe ser mayor a cero."
     if cantidad_requerida > stock_total_aprobado:
@@ -445,9 +747,9 @@ def ejecutar_picking_y_despacho(
             INSERT INTO despachos (
                 guia_id, fecha_hora, tipo_salida, sku, nombre, tipo_item, unidad_base,
                 cantidad_solicitada, regla_salida, destino_comunal_cliente, transporte,
-                estado_despacho, costo_total_salida, ingreso_estimado_venta,
-                observacion, lotes_consumidos_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                doble_conteo_validado, estado_despacho, costo_total_salida,
+                ingreso_estimado_venta, observacion, lotes_consumidos_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 guia_id,
@@ -461,6 +763,7 @@ def ejecutar_picking_y_despacho(
                 regla,
                 destino_limpio,
                 transporte_limpio,
+                1 if doble_conteo_validado else 0,
                 estado_despacho,
                 costo_salida,
                 ingreso_venta,
@@ -476,7 +779,7 @@ def ejecutar_picking_y_despacho(
             conn,
             "Ventas",
             guia_id,
-            f"ENTREGA / DESPACHO ({destino_limpio}): -{cantidad_requerida:g} {item['unidad_base']} "
+            f"DESPACHO EJECUTADO ({destino_limpio}): -{cantidad_requerida:g} {item['unidad_base']} "
             f"de {sku} - {item['nombre']} | Valor ref.: ${ingreso_venta:,.2f} [{estado_despacho}].",
             "Alta",
         )
@@ -492,11 +795,11 @@ def ejecutar_picking_y_despacho(
             conn,
             "Despacho",
             guia_id,
-            f"PICKING {regla} EJECUTADO: {detalle_lotes} | Transporte: {transporte_limpio or 'Por asignar'}.",
+            f"PICKING {regla} + DOBLE CONTEO OK: {detalle_lotes} | Transporte: {transporte_limpio or 'Por asignar'}.",
             "Operativa",
         )
 
-    return True, f"Guía **{guia_id}** registrada y saldo descontado bajo regla **{regla}**."
+    return True, f"Guía **{guia_id}** emitida y saldo descontado bajo regla **{regla}**."
 
 
 def construir_dataframe_stock(actas: list[dict]) -> pd.DataFrame:
@@ -507,6 +810,7 @@ def construir_dataframe_stock(actas: list[dict]) -> pd.DataFrame:
                 "SKU",
                 "Producto / Ítem",
                 "Tipo",
+                "Línea",
                 "Lote",
                 "Vencimiento",
                 "Ubicación",
@@ -532,6 +836,7 @@ def construir_dataframe_stock(actas: list[dict]) -> pd.DataFrame:
                 "SKU": a["sku"],
                 "Producto / Ítem": a["nombre"],
                 "Tipo": a["tipo_item"],
+                "Línea": a["linea_negocio"],
                 "Lote": a["lote"],
                 "Vencimiento": a["fecha_vencimiento"] or "N/A",
                 "Ubicación": a["ubicacion"],
@@ -576,7 +881,7 @@ def generar_excel_consolidado(
 
 
 # ==============================================================================
-# 4. ARQUITECTURA IMPLEMENTADA — ENCABEZADO CON LOGOS Y NAVEGACIÓN PRINCIPAL
+# 5. ENCABEZADO INSTITUCIONAL, LOGOS Y NAVEGACIÓN PRINCIPAL
 # ==============================================================================
 init_db()
 catalogo = load_catalogo()
@@ -586,7 +891,7 @@ despachos = load_despachos()
 pedidos = load_pedidos()
 eventos = load_eventos()
 
-col_enc_txt, col_enc_logos = st.columns([3.2, 1.3], vertical_alignment="center")
+col_enc_txt, col_enc_logos = st.columns([3.1, 1.4], vertical_alignment="center")
 with col_enc_txt:
     st.title(f"🏔️ {ENTIDAD_NOMBRE}")
     st.caption(ENTIDAD_SUBTITULO)
@@ -596,25 +901,25 @@ with col_enc_logos:
 with st.sidebar:
     renderizar_logos_aliados(ancho=105, en_barra_lateral=True)
     st.divider()
-    st.header("Arquitectura del Sistema")
+    st.header("Unidades y Módulos")
     modulo = st.radio(
-        "Seleccione unidad o módulo:",
+        "Seleccione un módulo:",
         [
-            "1. Almacén: Recepción Rápida",
+            "1. Almacén: Recepción Rápida (5 Etapas)",
             "2. Almacén: Calidad y Novedades",
-            "3. Almacén y Despacho (Picking)",
-            "4. Almacén: Stock y Trazabilidad",
+            "3. Almacén y Despacho (Picking / Salidas)",
+            "4. Almacén: Disponibilidad, Actas y Trazabilidad",
             "5. Unidad de Ventas y Colocación",
             "6. Unidad de Finanzas y Control",
             "7. Catálogo Maestro y Pre-Arribo",
         ],
     )
     st.divider()
-    st.markdown("**Resumen en Tiempo Real**")
+    st.markdown("**Control Operativo (SQLite)**")
     st.write(f"• Actas de recepción: **{len(actas)}**")
     st.write(f"• Guías de despacho: **{len(despachos)}**")
     st.write(f"• Pedidos de venta: **{len(pedidos)}**")
-    st.write(f"• Eventos transversales: **{len(eventos)}**")
+    st.write(f"• Eventos a áreas: **{len(eventos)}**")
 
     df_stock_global = construir_dataframe_stock(actas)
     excel_bytes = generar_excel_consolidado(df_stock_global, actas, despachos, pedidos, eventos)
@@ -628,17 +933,17 @@ with st.sidebar:
 
 
 # ==============================================================================
-# MÓDULO 1: ALMACÉN — RECEPCIÓN RÁPIDA (ETAPAS 1 A 5)
+# MÓDULO 1: RECEPCIÓN RÁPIDA (ETAPAS 1 A 5 + DESCARGA DE ACTA PDF)
 # ==============================================================================
-if modulo == "1. Almacén: Recepción Rápida":
-    st.subheader("Unidad de Almacén — Recepción Rápida (5 Etapas)")
+if modulo == "1. Almacén: Recepción Rápida (5 Etapas)":
+    st.subheader("Módulo 1 — Recepción Rápida (Etapas 1 a 5)")
 
     col_pre1, col_pre2, col_pre3 = st.columns([1.2, 1.3, 1.5])
     with col_pre1:
-        tipo_ingreso = st.selectbox("1. Tipo de Ingreso", TIPOS_INGRESO)
+        tipo_ingreso = st.selectbox("Etapa 1 · Tipo de Ingreso", TIPOS_INGRESO)
     with col_pre2:
         docs_disponibles = ["SIN PRE-ARRIBO / MANUAL"] + list(docs_prearribo.keys())
-        doc_sel = st.selectbox("2. Buscar / Escanear OC, OP o Devolución", docs_disponibles)
+        doc_sel = st.selectbox("Pre-Arribo: OC / Maquila / Devolución", docs_disponibles)
 
     doc_info = docs_prearribo.get(doc_sel)
     sku_defecto = doc_info["sku"] if doc_info else catalogo[0]["sku"]
@@ -646,7 +951,7 @@ if modulo == "1. Almacén: Recepción Rápida":
 
     with col_pre3:
         sku_sel = st.selectbox(
-            "3. Ítem / SKU a Recibir",
+            "Ítem / SKU a Recibir",
             skus_lista,
             index=skus_lista.index(sku_defecto) if sku_defecto in skus_lista else 0,
             format_func=lambda s: f"{s} — {get_item(s, catalogo)['nombre']} ({get_item(s, catalogo)['tipo']})",
@@ -654,16 +959,18 @@ if modulo == "1. Almacén: Recepción Rápida":
 
     item = get_item(sku_sel, catalogo)
     tipo_item = item["tipo"]
+    linea_negocio = item["linea_negocio"]
     esperado_base = float(doc_info["esperado_base"]) if doc_info else 0.0
 
     st.info(
-        f"**Clasificación Unificada ({tipo_item}):** Unidad base: *{item['unidad_base']}* | "
-        f"Empaque: *{item['unidad_empaque']}* ({item['factor_conversion']:g} {item['unidad_base']}/"
-        f"{item['unidad_empaque']}) | Rotación: *{item['regla_salida']}*"
+        f"**Clasificación Unificada — {tipo_item}** (*Línea: {linea_negocio}*): "
+        f"Unidad base: **{item['unidad_base']}** | Empaque: **{item['unidad_empaque']}** "
+        f"({item['factor_conversion']:g} {item['unidad_base']}/{item['unidad_empaque']}) | "
+        f"Rotación: **{item['regla_salida']}** | Zona sugerida: **{item['zona_sugerida']}**"
     )
 
     with st.form("form_recepcion_rapida"):
-        st.markdown("#### Etapa 2: Descarga, Verificación Física y Datos por Tipo de Ítem")
+        st.markdown("#### Etapa 2: Descarga, Verificación Física y Datos Adaptados por Tipo de Ítem")
         c1, c2, c3, c4 = st.columns(4)
 
         with c1:
@@ -691,9 +998,9 @@ if modulo == "1. Almacén: Recepción Rápida":
                 "Estado de Empaque / Seguridad",
                 ["Íntegro / Conforme", "Húmedo / Golpeado", "Sello Alterado", "Derrame / Avería"],
             )
-            condicion_termica = st.text_input(
-                "Condición Térmica / Humedad / Serie",
-                placeholder="Ej. 18°C / 55% HR / N/A",
+            condicion_conservacion = st.text_input(
+                "Humedad / Temp. / Serie / Estado",
+                placeholder="Ej. Humedad 11.5% / 20°C / Nuevo",
             )
 
         with c3:
@@ -708,12 +1015,12 @@ if modulo == "1. Almacén: Recepción Rápida":
 
         with c4:
             centro_costo = st.text_input(
-                "Centro de Costo / Área Destino",
-                value="Producción"
+                "Centro de Costo / Destino Operativo",
+                value="Producción / Maquila"
                 if tipo_item in ["Materia Prima", "Insumos"]
-                else "Ventas / Despacho"
+                else "Comercialización / Ventas"
                 if tipo_item == "Producto Terminado"
-                else "Operaciones / Mantenimiento",
+                else "Mantenimiento / Consumo Interno",
             )
             costo_unitario = st.number_input(
                 f"Costo Unitario Ref. ($/{item['unidad_base']})",
@@ -726,26 +1033,26 @@ if modulo == "1. Almacén: Recepción Rápida":
         diferencia = round(cantidad_base - esperado_base, 4) if esperado_base > 0 else 0.0
         if esperado_base > 0:
             if diferencia == 0:
-                st.success(f"Cruce OK: Coincide con lo esperado ({esperado_base:g} {item['unidad_base']}).")
+                st.success(f"Cruce OK: Cantidad recibida coincide con lo esperado ({esperado_base:g} {item['unidad_base']}).")
             else:
                 st.warning(
-                    f"DISCREPANCIA: Esperado {esperado_base:g} {item['unidad_base']} vs. "
+                    f"ALERTA DE DISCREPANCIA: Esperado {esperado_base:g} {item['unidad_base']} vs. "
                     f"Recibido {cantidad_base:g} {item['unidad_base']} (Diferencia: {diferencia:+g} {item['unidad_base']})."
                 )
 
-        st.markdown("#### Etapas 3 y 4: Control de Calidad, Etiquetado y Ubicación")
+        st.markdown("#### Etapas 3 y 4: Control de Calidad, Registro de Acta y Ubicación")
         q1, q2, q3, q4 = st.columns(4)
         with q1:
-            estado_calidad = st.selectbox("Estatus de Calidad *", ESTADOS_CALIDAD)
+            estado_calidad = st.selectbox("Etapa 3 · Estatus de Calidad *", ESTADOS_CALIDAD)
         with q2:
-            ubicacion = st.text_input("Ubicación Asignada (Zona-Rack-Nivel)", value=item["zona_sugerida"])
+            ubicacion = st.text_input("Etapa 4 · Ubicación (Zona-Rack-Estante)", value=item["zona_sugerida"])
         with q3:
-            motivo_novedad = st.text_input("Observación / Motivo", placeholder="Faltante, golpe, vencimiento...")
+            motivo_novedad = st.text_input("Observación / Motivo de Novedad", placeholder="Faltante, humedad, avería...")
         with q4:
-            evidencia_foto = st.file_uploader("Evidencia Fotográfica", type=["png", "jpg", "jpeg", "webp"])
+            evidencia_foto = st.file_uploader("Evidencia Fotográfica (opcional)", type=["png", "jpg", "jpeg", "webp"])
 
         guardar = st.form_submit_button(
-            "✅ Registrar Acta y Propagar a Ventas, Despacho y Finanzas",
+            "✅ Emitir Acta (Etapa 4) y Propagar a Ventas, Despacho y Finanzas (Etapa 5)",
             type="primary",
             use_container_width=True,
         )
@@ -763,6 +1070,7 @@ if modulo == "1. Almacén: Recepción Rápida":
                     "sku": sku_sel,
                     "nombre": item["nombre"],
                     "tipo_item": tipo_item,
+                    "linea_negocio": linea_negocio,
                     "unidad_base": item["unidad_base"],
                     "cantidad_base": cantidad_base,
                     "saldo_disponible": cantidad_base,
@@ -770,7 +1078,7 @@ if modulo == "1. Almacén: Recepción Rápida":
                     "diferencia": diferencia,
                     "lote": lote.strip(),
                     "estado_empaque": estado_empaque,
-                    "condicion_termica": condicion_termica.strip() or "N/A",
+                    "condicion_conservacion": condicion_conservacion.strip() or "N/A",
                     "fecha_vencimiento": str(fecha_venc) if aplica_venc else None,
                     "peso_bruto": peso_bruto,
                     "peso_neto": peso_neto,
@@ -788,30 +1096,43 @@ if modulo == "1. Almacén: Recepción Rápida":
                         """
                         INSERT INTO actas (
                             acta_id, fecha_registro, tipo_ingreso, doc_referencia, sku, nombre,
-                            tipo_item, unidad_base, cantidad_base, saldo_disponible, esperado_base,
-                            diferencia, lote, estado_empaque, condicion_termica, fecha_vencimiento,
-                            peso_bruto, peso_neto, centro_costo, costo_unitario, gasto_adicional,
-                            regla_salida, estado_calidad, ubicacion, motivo_novedad, tiene_evidencia
+                            tipo_item, linea_negocio, unidad_base, cantidad_base, saldo_disponible,
+                            esperado_base, diferencia, lote, estado_empaque, condicion_conservacion,
+                            fecha_vencimiento, peso_bruto, peso_neto, centro_costo, costo_unitario,
+                            gasto_adicional, regla_salida, estado_calidad, ubicacion, motivo_novedad,
+                            tiene_evidencia
                         ) VALUES (
                             :acta_id, :fecha_registro, :tipo_ingreso, :doc_referencia, :sku, :nombre,
-                            :tipo_item, :unidad_base, :cantidad_base, :saldo_disponible, :esperado_base,
-                            :diferencia, :lote, :estado_empaque, :condicion_termica, :fecha_vencimiento,
-                            :peso_bruto, :peso_neto, :centro_costo, :costo_unitario, :gasto_adicional,
-                            :regla_salida, :estado_calidad, :ubicacion, :motivo_novedad, :tiene_evidencia
+                            :tipo_item, :linea_negocio, :unidad_base, :cantidad_base, :saldo_disponible,
+                            :esperado_base, :diferencia, :lote, :estado_empaque, :condicion_conservacion,
+                            :fecha_vencimiento, :peso_bruto, :peso_neto, :centro_costo, :costo_unitario,
+                            :gasto_adicional, :regla_salida, :estado_calidad, :ubicacion, :motivo_novedad,
+                            :tiene_evidencia
                         )
                         """,
                         nueva_acta,
                     )
                     propagar_eventos_recepcion(conn, nueva_acta)
-                st.success(f"Acta **{acta_id}** registrada y propagada a las áreas.")
+                st.session_state["ultimo_acta_pdf"] = nueva_acta
                 st.rerun()
 
+    if "ultimo_acta_pdf" in st.session_state:
+        acta_reciente = st.session_state["ultimo_acta_pdf"]
+        st.success(f"Acta **{acta_reciente['acta_id']}** emitida y propagada correctamente.")
+        st.download_button(
+            label=f"🖨️ Descargar Acta de Recepción en PDF ({acta_reciente['acta_id']}.pdf)",
+            data=generar_pdf_acta_recepcion(acta_reciente),
+            file_name=f"{acta_reciente['acta_id']}.pdf",
+            mime="application/pdf",
+            type="primary",
+        )
+
 
 # ==============================================================================
-# MÓDULO 2: ALMACÉN — CALIDAD Y NOVEDADES
+# MÓDULO 2: CALIDAD Y NOVEDADES (INSPECTOR / SUPERVISOR)
 # ==============================================================================
 elif modulo == "2. Almacén: Calidad y Novedades":
-    st.subheader("Unidad de Almacén — Calidad, Cuarentena y Novedades")
+    st.subheader("Módulo 2 — Calidad, Cuarentena y Novedades")
 
     actas_novedad = [
         a for a in actas
@@ -834,15 +1155,22 @@ elif modulo == "2. Almacén: Calidad y Novedades":
                     st.write(f"**Cantidad recibida:** {a['cantidad_base']:g} {a['unidad_base']}")
                     st.write(f"**Empaque:** {a['estado_empaque']} | **Ubicación:** {a['ubicacion']}")
                     st.write(f"**Observación:** {a['motivo_novedad'] or 'Sin detalle'}")
+                    st.download_button(
+                        label=f"📄 Descargar Acta PDF ({a['acta_id']})",
+                        data=generar_pdf_acta_recepcion(a),
+                        file_name=f"{a['acta_id']}.pdf",
+                        mime="application/pdf",
+                        key=f"pdf_nov_{a['acta_id']}",
+                    )
                 with c2:
                     nuevo_estado = st.selectbox(
-                        "Dictamen de calidad",
+                        "Actualizar dictamen de calidad",
                         ESTADOS_CALIDAD,
                         index=ESTADOS_CALIDAD.index(a["estado_calidad"]),
                         key=f"cal_{a['acta_id']}",
                     )
                     dictamen_nota = st.text_input(
-                        "Resolución / Motivo",
+                        "Resolución / Motivo de liberación o devolución",
                         value=a["motivo_novedad"],
                         key=f"nota_{a['acta_id']}",
                     )
@@ -861,14 +1189,14 @@ elif modulo == "2. Almacén: Calidad y Novedades":
 
 
 # ==============================================================================
-# MÓDULO 3: ALMACÉN Y DESPACHO (PICKING / SALIDAS)
+# MÓDULO 3: ALMACÉN Y DESPACHO (PICKING / SALIDAS / DESCARGA GUÍA PDF)
 # ==============================================================================
-elif modulo == "3. Almacén y Despacho (Picking)":
-    st.subheader("Unidad de Almacén y Despacho — Picking FEFO/FIFO/LIFO y Salidas")
+elif modulo == "3. Almacén y Despacho (Picking / Salidas)":
+    st.subheader("Módulo 3 — Almacén y Despacho (Picking FEFO/FIFO/LIFO y Guías PDF)")
 
     skus_lista = [c["sku"] for c in catalogo]
     sku_desp = st.selectbox(
-        "Seleccione el Ítem / SKU a Despachar",
+        "Seleccione el Ítem / SKU para Picking o Salida",
         skus_lista,
         format_func=lambda s: f"{s} — {get_item(s, catalogo)['nombre']} (Regla: {get_item(s, catalogo)['regla_salida']})",
     )
@@ -879,7 +1207,7 @@ elif modulo == "3. Almacén y Despacho (Picking)":
     m1, m2, m3 = st.columns(3)
     m1.metric("Stock Aprobado Disponible", f"{total_disp:g} {item_d['unidad_base']}")
     m2.metric("Regla de Salida Activa", item_d["regla_salida"])
-    m3.metric("Stock Mínimo", f"{item_d['stock_minimo']:g} {item_d['unidad_base']}")
+    m3.metric("Stock Mínimo / Reorden", f"{item_d['stock_minimo']:g} {item_d['unidad_base']}")
 
     if lotes_disp:
         st.dataframe(
@@ -909,8 +1237,8 @@ elif modulo == "3. Almacén y Despacho (Picking)":
             tipo_salida = st.selectbox(
                 "Tipo de Salida",
                 [
-                    "Despacho a Consejo Comunal / Cliente",
-                    "Entrega a Producción / Planta",
+                    "Despacho a Cliente / Consejo Comunal",
+                    "Entrega a Producción / Maquila",
                     "Entrega a Mantenimiento / Área Interna",
                     "Devolución / Rechazo a Proveedor",
                 ],
@@ -923,13 +1251,17 @@ elif modulo == "3. Almacén y Despacho (Picking)":
             )
         with d2:
             destino_comunal = st.text_input(
-                "Destino / Consejo Comunal / Cliente *",
-                placeholder="Ej. Consejo Comunal Montaña Alta / San Felipe",
+                "Destino / Cliente / Consejo Comunal *",
+                placeholder="Ej. Consejo Comunal Montaña Alta / Punto San Felipe",
             )
-            transporte = st.text_input("Unidad / Vehículo / Responsable", placeholder="Ej. Camión Comunal 01")
+            transporte = st.text_input("Unidad / Vehículo / Conductor", placeholder="Ej. Unidad Comunal 02")
         with d3:
             estado_despacho = st.selectbox("Estatus de Despacho", ESTADOS_DESPACHO)
             obs_despacho = st.text_input("Observación / Guía / Referencia")
+
+        doble_conteo = st.checkbox(
+            "Candado de Control: Confirmo doble conteo físico entre almacenista y conductor/receptor."
+        )
 
         if st.form_submit_button("🚚 Confirmar Picking y Emitir Guía", type="primary", use_container_width=True):
             ok, msg = ejecutar_picking_y_despacho(
@@ -939,17 +1271,29 @@ elif modulo == "3. Almacén y Despacho (Picking)":
                 tipo_salida=tipo_salida,
                 destino_comunal_cliente=destino_comunal,
                 transporte=transporte,
+                doble_conteo_validado=doble_conteo,
                 estado_despacho=estado_despacho,
                 observacion=obs_despacho,
             )
             if ok:
-                st.success(msg)
+                st.session_state["ultima_guia_msg"] = msg
                 st.rerun()
             else:
                 st.error(msg)
 
+    if "ultima_guia_msg" in st.session_state and despachos:
+        st.success(st.session_state["ultima_guia_msg"])
+        guia_reciente = despachos[0]
+        st.download_button(
+            label=f"🖨️ Descargar Guía de Despacho en PDF ({guia_reciente['guia_id']}.pdf)",
+            data=generar_pdf_guia_despacho(guia_reciente),
+            file_name=f"{guia_reciente['guia_id']}.pdf",
+            mime="application/pdf",
+            type="primary",
+        )
+
     st.divider()
-    st.markdown("#### Historial de Guías de Despacho")
+    st.markdown("#### Historial y Descarga de Guías de Despacho (PDF)")
     if not despachos:
         st.caption("Aún no se han emitido guías de despacho.")
     else:
@@ -958,16 +1302,27 @@ elif modulo == "3. Almacén y Despacho (Picking)":
                 f"{g['guia_id']} | {g['fecha_hora']} | {g['sku']} - {g['nombre']} | "
                 f"-{g['cantidad_solicitada']:g} {g['unidad_base']} | {g['estado_despacho']}"
             ):
-                st.write(f"**Destino:** {g['destino_comunal_cliente']} | **Tipo:** {g['tipo_salida']}")
-                st.write(f"**Transporte:** {g['transporte'] or 'N/A'} | **Costo salida:** ${g['costo_total_salida']:,.2f}")
+                col_g1, col_g2 = st.columns([3, 1])
+                with col_g1:
+                    st.write(f"**Destino:** {g['destino_comunal_cliente']} | **Tipo:** {g['tipo_salida']}")
+                    st.write(f"**Transporte:** {g['transporte'] or 'N/A'} | **Costo salida:** ${g['costo_total_salida']:,.2f}")
+                with col_g2:
+                    st.download_button(
+                        label="🖨️ Descargar Guía PDF",
+                        data=generar_pdf_guia_despacho(g),
+                        file_name=f"{g['guia_id']}.pdf",
+                        mime="application/pdf",
+                        key=f"pdf_guia_{g['guia_id']}",
+                        use_container_width=True,
+                    )
                 st.dataframe(pd.DataFrame(g["lotes_consumidos"]), use_container_width=True, hide_index=True)
 
 
 # ==============================================================================
-# MÓDULO 4: ALMACÉN — STOCK, TRAZABILIDAD Y EVENTOS TRANSVERSALES
+# MÓDULO 4: DISPONIBILIDAD, REIMPRESIÓN DE ACTAS PDF Y TRAZABILIDAD
 # ==============================================================================
-elif modulo == "4. Almacén: Stock y Trazabilidad":
-    st.subheader("Unidad de Almacén — Disponibilidad, Trazabilidad y Eventos")
+elif modulo == "4. Almacén: Disponibilidad, Actas y Trazabilidad":
+    st.subheader("Módulo 4 — Disponibilidad, Centro de Impresión de Actas PDF y Trazabilidad")
 
     f1, f2, f3 = st.columns(3)
     with f1:
@@ -999,6 +1354,25 @@ elif modulo == "4. Almacén: Stock y Trazabilidad":
             data=df_view.to_csv(index=False).encode("utf-8-sig"),
             file_name=f"stock_almacen_{date.today().strftime('%Y%m%d')}.csv",
             mime="text/csv",
+        )
+
+    st.divider()
+    st.markdown("### Centro de Descarga / Reimpresión de Actas de Recepción (PDF)")
+    if not actas:
+        st.caption("No hay actas registradas aún.")
+    else:
+        mapa_actas = {
+            f"{a['acta_id']} | {a['fecha_registro'][:10]} | {a['sku']} - {a['nombre']} (Lote: {a['lote']}) [{a['estado_calidad']}]": a
+            for a in actas
+        }
+        sel_acta_lbl = st.selectbox("Seleccione un Acta de Recepción para descargar en PDF:", list(mapa_actas.keys()))
+        acta_seleccionada = mapa_actas[sel_acta_lbl]
+        st.download_button(
+            label=f"🖨️ Descargar Acta Oficial en PDF ({acta_seleccionada['acta_id']}.pdf)",
+            data=generar_pdf_acta_recepcion(acta_seleccionada),
+            file_name=f"{acta_seleccionada['acta_id']}.pdf",
+            mime="application/pdf",
+            type="primary",
         )
 
     st.divider()
@@ -1141,14 +1515,15 @@ else:
     with col_cat:
         st.markdown("#### Nuevo Ítem en Catálogo")
         with st.form("form_catalogo"):
-            n_sku = st.text_input("Código / SKU *", placeholder="PT-105")
-            n_nombre = st.text_input("Nombre del Ítem *", placeholder="Producto Comunal")
+            n_sku = st.text_input("Código / SKU *", placeholder="PT-PTC-500")
+            n_nombre = st.text_input("Nombre del Ítem *", placeholder="Por Tu Café 500g")
             n_tipo = st.selectbox("Tipo de Ítem", TIPOS_ITEM)
+            n_linea = st.selectbox("Línea de Negocio", ["Agroalimentaria", "Agrotécnica y Ferretera"])
             n_unidad = st.text_input("Unidad Base", value="und")
             n_empaque = st.text_input("Unidad de Empaque", value="Caja")
-            n_factor = st.number_input("Unidades por Empaque", min_value=0.01, value=24.0)
+            n_factor = st.number_input("Unidades por Empaque", min_value=0.01, value=12.0)
             n_regla = st.selectbox("Regla de Salida", REGLAS_SALIDA)
-            n_zona = st.text_input("Zona Sugerida", value="ZONA-PT-B1")
+            n_zona = st.text_input("Zona Sugerida", value="ZONA-PT-B2")
             n_costo = st.number_input("Costo Ref. ($)", min_value=0.0, value=1.0, step=0.05)
             n_precio = st.number_input("Precio Venta Ref. ($)", min_value=0.0, value=1.5, step=0.05)
 
@@ -1163,15 +1538,16 @@ else:
                         conn.execute(
                             """
                             INSERT INTO catalogo (
-                                sku, nombre, tipo, unidad_base, factor_conversion,
+                                sku, nombre, tipo, linea_negocio, unidad_base, factor_conversion,
                                 unidad_empaque, stock_minimo, regla_salida, zona_sugerida,
                                 costo_referencia, precio_venta_ref
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 sku_limpio,
                                 n_nombre.strip(),
                                 n_tipo,
+                                n_linea,
                                 n_unidad.strip() or "und",
                                 float(n_factor),
                                 n_empaque.strip() or "Bulto",
@@ -1186,29 +1562,33 @@ else:
                     st.rerun()
 
     with col_doc:
-        st.markdown("#### Registrar Orden de Pre-Arribo (OC / OP / Devolución)")
+        st.markdown("#### Registrar Orden de Pre-Arribo (OC / Maquila / Devolución)")
         st.dataframe(pd.DataFrame(list(docs_prearribo.values())), use_container_width=True, hide_index=True)
         with st.form("form_prearribo"):
-            d_id = st.text_input("Código Documento *", placeholder="OC-GMY-020")
+            d_id = st.text_input("Código Documento *", placeholder="OC-GMY-025")
+            d_tipo = st.selectbox(
+                "Tipo de Documento",
+                ["Orden de Compra (OC)", "Orden de Maquila / Traslado", "Nota de Devolución / Reingreso"],
+            )
             d_sku = st.selectbox(
                 "SKU Esperado",
                 [c["sku"] for c in catalogo],
                 format_func=lambda s: f"{s} — {get_item(s, catalogo)['nombre']}",
             )
             d_cant = st.number_input("Cantidad Esperada (Unidad Base)", min_value=0.01, value=100.0)
-            d_prov = st.text_input("Proveedor / Origen *", placeholder="Productor / Planta")
+            d_prov = st.text_input("Productor / Maquilador / Origen *", placeholder="Torrefactora El Cafetal / Productor")
 
             if st.form_submit_button("Guardar Pre-Arribo"):
                 doc_limpio = d_id.strip().upper()
                 if not doc_limpio or not d_prov.strip():
-                    st.error("Código y proveedor/origen son obligatorios.")
+                    st.error("Código y origen/proveedor son obligatorios.")
                 elif doc_limpio in docs_prearribo:
                     st.error("Ese código de documento ya existe.")
                 else:
                     with get_conn() as conn:
                         conn.execute(
-                            "INSERT INTO documentos_prearribo (doc_id, sku, esperado_base, origen_proveedor) VALUES (?, ?, ?, ?)",
-                            (doc_limpio, d_sku, float(d_cant), d_prov.strip()),
+                            "INSERT INTO documentos_prearribo (doc_id, tipo_doc, sku, esperado_base, origen_proveedor) VALUES (?, ?, ?, ?, ?)",
+                            (doc_limpio, d_tipo, d_sku, float(d_cant), d_prov.strip()),
                         )
                     st.success(f"Documento {doc_limpio} registrado.")
                     st.rerun()
